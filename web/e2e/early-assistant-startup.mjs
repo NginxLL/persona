@@ -14,38 +14,71 @@ assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(origin.hostname) && origi
 
 // Preview can proxy /api to the mock hub but cannot rewrite <base>. Model the production proxy stripping its
 // prefix and passing X-Forwarded-Prefix, then apply the same HTML replacement as the hub's withBase.
-async function serveUnderPrefix(context, prefix) {
+async function serveUnderPrefix(context, prefix, isTearingDown) {
   await context.route((url) => url.origin === origin.origin && url.pathname.startsWith(prefix + "/"), async (route) => {
-    const url = new URL(route.request().url());
-    url.pathname = url.pathname.slice(prefix.length);
-    const response = await route.fetch({
-      url: url.href,
-      headers: { ...await route.request().allHeaders(), "x-forwarded-prefix": prefix, "accept-encoding": "identity" },
-    });
-    if (!route.request().isNavigationRequest()) {
-      await route.fulfill({ response });
-      return;
+    const request = route.request();
+    try {
+      const url = new URL(request.url());
+      url.pathname = url.pathname.slice(prefix.length);
+      const response = await route.fetch({
+        url: url.href,
+        headers: { ...await request.allHeaders(), "x-forwarded-prefix": prefix, "accept-encoding": "identity" },
+      });
+      if (!request.isNavigationRequest()) {
+        await route.fulfill({ response });
+        return;
+      }
+      const html = await response.text();
+      const baseTag = '<base href="/" />';
+      assert.ok(html.includes(baseTag), "Preview did not serve the built web shell");
+      const headers = response.headers();
+      delete headers["content-length"];
+      await route.fulfill({ response, headers, body: html.replace(baseTag, `<base href="${prefix}/" />`) });
+    } catch (error) {
+      if (isTearingDown()) {
+        const teardownError = /Route is already handled|Target page, context or browser has been closed|Request context disposed|[Rr]esponse has been disposed/;
+        if (error instanceof Error && teardownError.test(error.message)) return;
+        // Playwright suppresses handler rejections after unrouting, so keep unexpected errors visible and fatal.
+        console.error(error);
+        process.exitCode = 1;
+      }
+      throw error;
     }
-    const html = await response.text();
-    const baseTag = '<base href="/" />';
-    assert.ok(html.includes(baseTag), "Preview did not serve the built web shell");
-    const headers = response.headers();
-    delete headers["content-length"];
-    await route.fulfill({ response, headers, body: html.replace(baseTag, `<base href="${prefix}/" />`) });
   });
 }
 
 async function check(browser, prefix) {
   const context = await browser.newContext({ serviceWorkers: "block" });
+  const assistantPath = `${prefix}/api/v1/assistant`;
+  let tearingDown = false;
   try {
-    if (prefix) await serveUnderPrefix(context, prefix);
-    await context.addInitScript(() => {
+    await context.addInitScript((expectedAssistantPath) => {
       localStorage.setItem("persona.token", "mock");
       localStorage.setItem("persona.language", "en");
-    });
+      // The classic inline script runs during parsing. The entry module runs after parsing and has no currentScript.
+      const originalFetch = window.fetch;
+      window.fetch = function (...args) {
+        const [input, init] = args;
+        const request = input instanceof Request ? input : undefined;
+        const method = init?.method ?? request?.method ?? "GET";
+        const target = request?.url ?? input;
+        if (String(method).toUpperCase() === "GET" && URL.canParse(target, document.baseURI)) {
+          const url = new URL(target, document.baseURI);
+          if (url.origin === location.origin && url.pathname === expectedAssistantPath && !url.search) {
+            const script = document.currentScript;
+            window.__startupAssistantSource = {
+              readyState: document.readyState,
+              inlineScript: script !== null && !script.hasAttribute("src"),
+            };
+          }
+        }
+        return Reflect.apply(originalFetch, this, args);
+      };
+    }, assistantPath);
     // Leave the socket open without a server hello. The store deliberately refreshes /assistant after hello.
     await context.routeWebSocket((url) => url.pathname.endsWith("/api/v1/ws"), () => {});
     const page = await context.newPage();
+    if (prefix) await serveUnderPrefix(context, prefix, () => tearingDown);
     const reads = [];
     page.on("request", (request) => {
       const url = new URL(request.url());
@@ -55,18 +88,17 @@ async function check(browser, prefix) {
     await page.goto(new URL(path, origin).href, { waitUntil: "domcontentloaded" });
     await page.locator("[data-chat-content] :is([data-user-bubble], [data-answer])[data-items]").first()
       .waitFor({ state: "visible", timeout: 30_000 });
-    assert.deepEqual(reads, [prefix + "/api/v1/assistant"], `${path} must make one startup assistant request`);
-    const { started, firstAssetEnd } = await page.evaluate((prefix) => {
-      const resources = performance.getEntriesByType("resource");
-      const assistant = resources.find((r) => new URL(r.name).pathname === prefix + "/api/v1/assistant" && !new URL(r.name).search);
-      const assets = resources.filter((r) => new URL(r.name).pathname.startsWith(prefix + "/assets/"));
-      return { started: assistant?.startTime, firstAssetEnd: Math.min(...assets.map((r) => r.responseEnd)) };
-    }, prefix);
-    assert.ok(Number.isFinite(started) && Number.isFinite(firstAssetEnd) && started < firstAssetEnd,
-      `${path} assistant starts at ${started} ms, first asset ends at ${firstAssetEnd} ms`);
-    console.log(`PASS ${path} assistant started at ${started.toFixed(1)} ms, first asset finished at ${firstAssetEnd.toFixed(1)} ms`);
+    assert.deepEqual(reads, [assistantPath], `${path} must make one startup assistant request`);
+    const source = await page.evaluate(() => window.__startupAssistantSource);
+    assert.deepEqual(source, { readyState: "loading", inlineScript: true },
+      `${path} assistant must start from an inline script during document parsing`);
+    console.log(`PASS ${path} assistant started from an inline script during document parsing`);
   } finally {
-    await context.close();
+    tearingDown = true;
+    if (!context.isClosed()) {
+      await context.unrouteAll({ behavior: "ignoreErrors" });
+      await context.close();
+    }
   }
 }
 
