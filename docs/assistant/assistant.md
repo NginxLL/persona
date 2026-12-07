@@ -559,8 +559,8 @@ An assistant conversation (the main one, a space's, a track's) reads and writes 
 
 Newly prepared Assistant processes with a configured lark-cli receive an argv-checking PATH shim. The script itself
 can run normally; each actual CLI invocation requests its own Lark decision. Reads run without a Lark card, while
-configured `allow` rules run without one. Every other write — ordinary document updates, bot and user sends,
-deletion, high-risk and unknown actions — still asks, including in bypass (#22539). Ordered
+configured `allow` rules run without one. Bypass mode also lets ordinary writes and supported bot sends run without
+a card (#24982 reverted #22651); sends as the user, deletion, high-risk and unknown actions still ask. Ordered
 explicit rules, space/remote mandatory write confirmation and Inbox restrictions remain. Runtime-native script
 permissions are separate. CLI-only commands in those prepared sessions defer their static Lark check; other command
 gates and unprepared processes retain the static behavior described above.
@@ -1074,6 +1074,7 @@ In the assistant's composer (web, and the iPhone/iPad shell composer's `Composer
 ## Pictures in replies (#9473)
 
 A reply that names a picture by address (Markdown `![alt](https://…)`, often what an Agent found on the web) is drawn by the apps from the manager, not from the picture's host: `GET /api/v1/remote-image` (`assistant/remote_image.go` over `server/internal/remoteimage`, feature `remote_images`) fetches it from the open internet only, checks and scales it, and keeps it in `cache/remote-images/` (a cache, at most 512 MiB). The host sees the manager's address and never a device's, and the apps get the size they draw. Limits, refusals and the answer are in `docs/protocol/protocol.md` ("Remote images (#9473)"). The user's own Agents' and assistant's replies load at once; content other people wrote (Inbox, mail, Lark, channels) keeps a tap in the apps, since its pictures may be tracking pixels.
+The apps draw web addresses only: a picture named by a path on a computer (`![alt](/path/to/chart.png)`) is not drawn there. A channel that sends pictures can send such a file from the assistant directory of a computer whose node the manager starts itself (`images_out` in `docs/extensions/channels.md`, #14462).
 
 ## Pitfalls
 
